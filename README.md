@@ -1,4 +1,4 @@
-# shifter-windows-radeon-5500m
+# shifter-windows-radeon-6700XT
 
 **Qwen4-35B-A3B on an 8 GB, 50 W laptop GPU, on Windows.** This repository ports
 Shifter's pure-Vulkan inference engine to **Windows** and tunes it for the **AMD Radeon Pro
