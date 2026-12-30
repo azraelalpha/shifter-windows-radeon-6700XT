@@ -139,3 +139,35 @@ output tokens**. That silently truncated long generations (and agent-framework c
 summaries, which deliberately omit `max_tokens`). The fix — now in this repo — leaves such requests
 uncapped (generation runs to EOS or `capacity − prompt − 1`); an explicit client `max_tokens` is
 still honored.
+
+## The aside cap for long alternating chats
+
+`serve.py`'s set-aside mechanism saves a conversation's KV when a different one arrives, so
+switching back is a restore instead of a re-prefill. But it only saved up to
+`ASIDE_MAX_POSITIONS = 65536` positions — so any conversation longer than ~66K tokens was
+**not** saved, and alternating long chats re-prefilled the full context on every switch
+(~1–2 min at 100K+).
+
+**The fix (this repo):** raise the cap to **250,000** positions, env-tunable via
+`SHIFTER_ASIDE_MAX_POSITIONS` (default 250000). One-constant change; no other behavior touched.
+
+Measured with two alternating **159K-token** conversations (`bench/test_aside_switch.py`):
+
+| Turn | Wall | Cache reuse | Prefill |
+|---|---|---|---|
+| A1 (first) | 77.3 s | 0% | 76.5 s |
+| B1 (switch from A) | 77.1 s | 0% | 76.2 s |
+| **A2 (switch back to A)** | **1.1 s** | **100% (159157/159195)** | **0.25 s** |
+| B2 (switch back to B) | 77.3 s | 0% | 76.5 s |
+
+Engine log: `set aside a conversation of 159193 tokens (159193 positions saved, 0.29 s)` →
+`restored ... (0.07 s)`. The old 65536 cap would have blocked the save (159193 > 65536).
+
+- **No context bleed:** strict-prefix cache; leak checks all clean.
+- **No decode regression:** 78–92 tok/s across turns.
+- **VRAM:** the ~1.85 GiB aside buffer (159K pos × 12.1 KB) was absorbed by expert-cache
+  eviction — no OOM.
+- **Caveat:** the aside holds **one** conversation. In strict alternation (A,B,A,B) only the
+  set-aside one is restored; the other re-prefills (it's discarded when the first is restored).
+  Grouped turns (A,A,B,B) benefit both. Preserving two simultaneously would need a dual-context
+  design, not this cap.

@@ -74,7 +74,7 @@ ASIDE_ENABLED = os.environ.get("SHIFTER_ASIDE", "0") == "1"
 ASIDE_SLOT = PIN_SLOTS + 6
 ASIDE_EXT_SLOTS = tuple(PIN_SLOTS + 7 + i for i in range(4))  # wider reaches of later side requests
 ASIDE_MIN_TOKENS = 2048       # not worth it below this many tokens past the pinned start
-ASIDE_MAX_POSITIONS = 65536   # saved positions at most (about 0.8 GB with the 8-bit cache)
+ASIDE_MAX_POSITIONS = int(os.environ.get("SHIFTER_ASIDE_MAX_POSITIONS", "250000"))  # saved positions at most (env-tunable; ~2.9 GB snapshot buffer at 250K, 8-bit cache)
 ASIDE_GEN = 4096              # the room given to a side request's answer
 
 
