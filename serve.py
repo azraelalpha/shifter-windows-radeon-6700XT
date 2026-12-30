@@ -1843,14 +1843,19 @@ class Model:
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
-        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
+        # No client-supplied max_tokens → uncapped: let generation run until EOS or the
+        # context is full (was a silent 4096 cap, which truncated Hermes' compression
+        # summaries — Hermes deliberately omits max_tokens on those calls).
+        _mt = body.get("max_completion_tokens") or body.get("max_tokens")
+        max_tokens = int(_mt) if _mt else None
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]
         e = self.engine
         with e.lock:
             t0 = time.time()
-            limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
+            room = e.capacity - len(prompt_ids) - 1
+            limit = room if max_tokens is None else min(max_tokens, room)
             if ephemeral:
                 fed = len(prompt_ids)
                 gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
@@ -2024,6 +2029,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError, TypeError) as e:
             self.send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
         except Exception as e:  # engine failure
+            import traceback; traceback.print_exc()
             self.send_json(500, {"error": {"message": str(e), "type": "server_error"}})
 
     # Anthropic's Messages API: the request is translated to the chat body below, run through
