@@ -22,6 +22,27 @@ and the original 780M README as [`README.upstream-780m.md`](README.upstream-780m
 > speedups switch on only under **AMD's own driver**; other RDNA1 cards (RX 5500/5600/5700)
 > should work but are untested.
 
+## Also validated: RX 6700 XT (RDNA2, 12 GB discrete)
+
+This fork's RDNA2 path was validated on an **AMD RX 6700 XT** (`gfx1031`, 12 GB, Windows 11) —
+the first *discrete* RDNA2 card run through it. The headline finding: the cooperative-matrix
+(WMMA) path the Windows driver exposes on RDNA2 is **broken on `gfx1031`** (garbled output,
+KV-slab OOMs, ~50× slower prefill). `ENGINE_NO_WMMA=1` switches to the int8-dot wave32 path,
+which also unlocks Q8/KV4V KV and layer-major prefill. With that and a tuned VRAM reserve, the
+card runs Qwen4-35B-A3B at **95–122 tok/s decode / ~2,000–2,100 tok/s prefill** with a validated
+**512K context** — about 1.4–1.7× the decode and ~2× the prefill of the HIP/ROCm (Strata)
+baseline on the same machine, with no ROCm/HIP stack at all.
+
+Full story, exact config, every measurement, and the model-format constraints:
+[`docs/RADEON_RX_6700XT.md`](docs/RADEON_RX_6700XT.md). Launcher:
+[`run-qwen4-6700xt.bat`](run-qwen4-6700xt.bat).
+
+> [!NOTE]
+> **Powered by Qwen4-35B-A3B — and built by it, too.** The Hermes agent that ported, tuned, and
+> validated this RX 6700 XT setup runs on **Qwen4-35B-A3B**: first on the Strata/HIP stack, and
+> once Shifter was working, on Shifter itself, on this same GPU. The model this engine serves is
+> the same model that helped make it serve better on RDNA2. =)
+
 ## Speed by context length
 
 ### On the command line (latest build, continuing a document)
