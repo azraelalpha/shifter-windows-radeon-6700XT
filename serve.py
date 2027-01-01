@@ -25,7 +25,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
@@ -73,9 +73,60 @@ FG_SAVE_SLOT = PIN_SLOTS + 5
 ASIDE_ENABLED = os.environ.get("SHIFTER_ASIDE", "0") == "1"
 ASIDE_SLOT = PIN_SLOTS + 6
 ASIDE_EXT_SLOTS = tuple(PIN_SLOTS + 7 + i for i in range(4))  # wider reaches of later side requests
+# State-only snapshot taken at the prompt boundary before every generation. A client that drops
+# mid-stream leaves an orphaned partial in the held state; restoring this slot rewinds position +
+# GDN/MTP/logits to the boundary so the retry matches the live tier instead of re-prefilling.
+# The prompt's KV is never overwritten by generation (it only writes past the boundary), so the
+# snapshot does not need to carry KV. See Model.run's GeneratorExit rollback.
+DISCONNECT_SAVE_SLOT = PIN_SLOTS + 11
 ASIDE_MIN_TOKENS = 2048       # not worth it below this many tokens past the pinned start
 ASIDE_MAX_POSITIONS = int(os.environ.get("SHIFTER_ASIDE_MAX_POSITIONS", "250000"))  # saved positions at most (env-tunable; ~2.9 GB snapshot buffer at 250K, 8-bit cache)
 ASIDE_GEN = 4096              # the room given to a side request's answer
+
+# #728-family reasoning-loop recovery (tail injection), ported from NoTensorStrata's
+# reasoning_loop_recovery. On with SHIFTER_REASONING_LOOP_RECOVERY=1 (run-shifter-test.bat).
+# Detection: every LOOP_CHECK_EVERY tokens of a still-thinking reply, the share of the last
+# 2,000 words inside 12-word passages seen three times or more; at or over LOOP_COVERAGE the
+# reply is in a loop. Recovery (tail injection): the low-effort instruction is fed after the
+# generated reasoning — the engine session continues, nothing is re-prefilled — and the same
+# output resumes. One recovery per request. The new generation limit is clamped to the client's
+# remaining budget AND the context room (NoTensorStrata's recovery did not clamp: a prompt plus
+# an unclamped max_new over the context errored the turn).
+LOOP_RECOVERY = os.environ.get("SHIFTER_REASONING_LOOP_RECOVERY", "0").strip().lower() in ("1", "true", "on", "recover")
+LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning
+LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
+LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
+LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a short period
+LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+_THINK_CLOSE = chr(60) + "/think" + chr(62)   # exact  tag; built from chr() so no editor/tool layer strips it
+RECOVERY_INSTRUCTION = "\n\nReasoning effort is set to low. I have thought about this long enough; time to give my answer.\n"
+
+
+def reasoning_repeat_coverage(text):
+    """Coverage of recent words by 12-word passages seen at least three times.
+
+    Only reasoning is supplied. The history (the last LOOP_HISTORY_WORDS words) detects repeated
+    verification passes separated by long code drafts; the recent window excludes old repetitions.
+    A loop can also be one long word (a 24k-digit string cycling an 11-digit pattern): the word
+    split makes it a single word and no word count grows, so before the word count the last
+    LOOP_TAIL_CHARS chars are checked for a period of at most LOOP_TAIL_PERIOD, and a periodic tail
+    reads as full coverage: it is all of the recent output, repeated.
+    """
+    tail = text[-LOOP_TAIL_CHARS:].lower()
+    if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
+        return 1.0
+    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
+    width, window = 12, 2000
+    if len(words) < window:
+        return 0.0
+    grams = [tuple(words[i:i + width]) for i in range(len(words) - width + 1)]
+    counts = Counter(grams)
+    start = max(0, len(words) - window)
+    covered = set()
+    for i in range(start, len(grams)):
+        if counts[grams[i]] >= 3:
+            covered.update(range(i, i + width))
+    return len(covered) / (len(words) - start)
 
 
 def common_prefix_len(a, b):
@@ -369,7 +420,9 @@ class Engine:
         a = self.aside
         best = 0
         n = len(a["tokens"])
-        if len(prompt) > n and prompt[:n] == a["tokens"]:
+        # `>=` (not `>`): a pure retry whose prompt EQUALS the set-aside conversation must match,
+        # so it is restored and resumed instead of being dropped as "went on without it".
+        if len(prompt) >= n and prompt[:n] == a["tokens"]:
             best = n
         for toks in a["active"].values():
             m = len(toks)
@@ -380,7 +433,7 @@ class Engine:
     def _match_len(self, prompt):
         """The longest cached start of `prompt` without the conversation set aside."""
         best = 0
-        if self.tokens and len(prompt) > len(self.tokens) and prompt[:len(self.tokens)] == self.tokens:
+        if self.tokens and len(prompt) >= len(self.tokens) and prompt[:len(self.tokens)] == self.tokens:
             best = len(self.tokens)
         for toks in list(self.active.values()) + [rec["tokens"] for rec in self.pinned.values()]:
             if best < len(toks) < len(prompt) and prompt[:len(toks)] == toks:
@@ -609,9 +662,11 @@ class Engine:
         if split is None or not 0 < split <= len(prompt):
             split = len(prompt)
 
-        # Pick the longest strict prefix match; break ties live > active > pinned > disk.
+        # Pick the longest cached prefix match; the live tier also matches a prompt EQUAL to the
+        # held state (a retry after a disconnect rollback — resume, don't re-prefill). Ties:
+        # live > active > pinned > disk.
         best_len, best_pri, best_kind, best_ref = 0, -1, "miss", None
-        if self.tokens and len(prompt) > len(self.tokens) and prompt[:len(self.tokens)] == self.tokens:
+        if self.tokens and len(prompt) >= len(self.tokens) and prompt[:len(self.tokens)] == self.tokens:
             best_len, best_pri, best_kind, best_ref = len(self.tokens), 4, "live", None
         for slot, toks in self.active.items():
             n = len(toks)
@@ -820,6 +875,31 @@ class Engine:
                 yield msg["tok"]
                 if not msg["consumed"]:
                     return
+
+    # ----- disconnect rollback (see DISCONNECT_SAVE_SLOT) -----
+    def snapshot_disconnect_point(self):
+        """Snapshot the engine state at the current position — the prompt boundary, right before
+        generation — so a client that drops mid-stream can be rolled back to it instead of the
+        retry re-prefilling. State-only: generation never overwrites the prompt's KV, so the
+        snapshot does not need to carry it."""
+        self.call(op="snapshot", slot=DISCONNECT_SAVE_SLOT, kv=False, state=True)
+
+    def rollback_after_disconnect(self, prompt_len):
+        """After a mid-generation client drop, restore the engine to the prompt boundary and drop
+        the orphaned partial (and any injected recovery instruction) from the held state. The retry
+        then matches the live tier — its prompt equals the held state — and resumes with no prefill.
+        Returns False if the boundary snapshot was missing or the restore failed; the caller then
+        falls back to the old pinned-prefix re-prefill path."""
+        res = self.call(op="restore", slot=DISCONNECT_SAVE_SLOT)
+        if not res.get("ok"):
+            sys.stderr.write("cache: disconnect rollback failed (slot %d restore) — the next "
+                             "request re-prefills\n" % DISCONNECT_SAVE_SLOT)
+            return False
+        self.tokens = self.tokens[:prompt_len]
+        self.active = {s: t for s, t in self.active.items() if len(t) <= prompt_len}
+        sys.stderr.write("cache: rolled back to the prompt boundary after a client drop (%d tokens "
+                         "held; the retry resumes from cache)\n" % len(self.tokens))
+        return True
 
 
 TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
@@ -1235,6 +1315,14 @@ class Model:
                              spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
                              expert_profile=getattr(args, "expert_profile", ""),
                              chunk=getattr(args, "chunk", 0))
+        # live stats for the widget's GET /stats (shifter-widget)
+        self.busy = 0
+        self.live = None        # (tokens, t0) while generating
+        self.last = None        # last completed request's snapshot
+        self.totals = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "decode_s": 0.0}
+        self.mem = None         # last engine mem_info snapshot
+        self.mem_at = 0.0
+        self._started = time.time()
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -1839,8 +1927,12 @@ class Model:
         return split, sys_split, query_split
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
-            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None):
-        """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
+            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None, thinking=False):
+        """Yield (delta_text, finish) pieces; holds the engine lock throughout.
+
+        `thinking`: the prompt ends with  — the reply opens a reasoning block; the loop-recovery
+        detection only watches a still-thinking reply.
+        """
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         # No client-supplied max_tokens → uncapped: let generation run until EOS or the
@@ -1865,35 +1957,90 @@ class Model:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
                                 query_split=query_split, progress_cb=on_progress, images=images,
                                 gen_limit=limit)
+                # Snapshot the prompt boundary so a mid-generation client drop can be rolled back
+                # to it (state-only: generation never overwrites the prompt's KV). See
+                # Engine.snapshot_disconnect_point / rollback_after_disconnect.
+                e.snapshot_disconnect_point()
                 t1 = time.time()
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
+            # Loop recovery (tail injection): watch the reasoning of a still-thinking reply for
+            # repeated passages; on detection, feed the low-effort instruction after the generated
+            # text (the engine session continues — nothing is re-prefilled) and resume the same
+            # output. One recovery per request. Ephemeral utility requests are never recovered.
+            recovery_done = not (LOOP_RECOVERY and thinking and not ephemeral)
+            next_check = LOOP_CHECK_EVERY
             try:
-                for tok in gen:
-                    if t1 is None:
-                        t1 = time.time()
-                    if tok in self.eos:
-                        finish = "stop"
+                while True:
+                    recovered = False
+                    for tok in gen:
+                        if t1 is None:
+                            t1 = time.time()
+                        if tok in self.eos:
+                            finish = "stop"
+                            break
+                        out.append(tok)
+                        self.live = (len(out), t1)
+                        prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
+                        cur = self.tok.decode(out[pre:], skip_special_tokens=skip_special_tokens)
+                        if len(cur) <= len(prev) or cur.endswith("\ufffd"):
+                            continue
+                        delta = cur[len(prev):]
+                        pre, rd = rd, len(out)
+                        full = text + delta
+                        cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
+                        if cut >= 0:
+                            yield full[len(text):cut], None
+                            finish = "stop"
+                            break
+                        yield delta, None
+                        text = full
+                        if not recovery_done and len(out) >= next_check and _THINK_CLOSE not in full:
+                            next_check = len(out) + LOOP_CHECK_EVERY
+                            cov = reasoning_repeat_coverage(full)
+                            if cov >= LOOP_COVERAGE:
+                                instr_ids = self.tok.encode(RECOVERY_INSTRUCTION, add_special_tokens=False).ids
+                                if len(e.tokens) + len(instr_ids) + 1 < e.capacity:
+                                    sys.stderr.write("[shifter] repeated reasoning detected at %d tokens "
+                                                     "(coverage=%.3f); resuming with the low-effort instruction "
+                                                     "(reasoning_loop_recovery)\n" % (len(out), cov))
+                                    sys.stderr.flush()
+                                    gen.close()
+                                    e.call(op="feed", ids=instr_ids)
+                                    e.tokens.extend(instr_ids)
+                                    fed += len(instr_ids)
+                                    out.extend(instr_ids)
+                                    idelta = self.tok.decode(instr_ids, skip_special_tokens=skip_special_tokens)
+                                    pre = rd = len(out)
+                                    yield idelta, None
+                                    text += idelta
+                                    recovery_done = True
+                                    recovered = True
+                                    break
+                                recovery_done = True   # no room for the instruction: stop checking
+                    if not recovered:
                         break
-                    out.append(tok)
-                    prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
-                    cur = self.tok.decode(out[pre:], skip_special_tokens=skip_special_tokens)
-                    if len(cur) <= len(prev) or cur.endswith("\ufffd"):
-                        continue
-                    delta = cur[len(prev):]
-                    pre, rd = rd, len(out)
-                    full = text + delta
-                    cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
-                    if cut >= 0:
-                        yield full[len(text):cut], None
-                        finish = "stop"
-                        break
-                    yield delta, None
-                    text = full
+                    # The NoTensorStrata clamp-bug fix: the new limit respects the client's
+                    # remaining budget AND the context room left by prompt + generated text.
+                    room = e.capacity - len(e.tokens) - 1
+                    limit = room if max_tokens is None else min(max_tokens - len(out), room)
+                    gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
+            except GeneratorExit:
+                # Client dropped mid-generation: roll the engine back to the prompt boundary so the
+                # retry matches the live tier (its prompt now equals the held state) and resumes
+                # with no prefill. Ephemeral requests are skipped — run_ephemeral's own finally
+                # already restores the live state. Re-raise so the generator closes cleanly.
+                if not ephemeral:
+                    try:
+                        e.rollback_after_disconnect(len(prompt_ids))
+                    except Exception:
+                        pass  # engine trouble during rollback — the next request re-prefills
+                raise
             finally:
                 gen.close()
+                self.live = None
             if t1 is None:
                 t1 = time.time()
             decode_s = max(1e-6, time.time() - t1)
@@ -1929,7 +2076,59 @@ class Model:
                           "tok_s": len(out) / decode_s if len(out) else 0.0,
                           "spec_str": spec_str,
                           "compaction": comp_meta}
+            self.last = {"prompt_tokens": eff_prompt_tokens,
+                         "cached_tokens": e.last_cached_tokens,
+                         "prefilled": fed,
+                         "completion_tokens": len(out),
+                         "prefill_s": t1 - t0, "decode_s": decode_s,
+                         "tok_s": len(out) / decode_s if len(out) else 0.0,
+                         "spec": {"rounds": rounds, "accepted": acc, "drafted": dr}}
+            self.totals["requests"] += 1
+            self.totals["prompt_tokens"] += eff_prompt_tokens
+            self.totals["completion_tokens"] += len(out)
+            self.totals["decode_s"] += decode_s
             yield "", finish
+
+    def stats_snapshot(self):
+        """GET /stats payload for the shifter widget. Read-only: mem_info is
+        only queried when the engine lock is free (never mid-request, and a
+        non-blocking acquire means a poll never waits on a generation), so it
+        can't interleave with a request's stdio traffic."""
+        e = self.engine
+        now = time.time()
+        mem = self.mem
+        if mem is None or now - self.mem_at > 5.0:
+            if e.lock.acquire(blocking=False):
+                try:
+                    mem = e.call(op="mem_info")
+                    self.mem = mem
+                    self.mem_at = now
+                except Exception:
+                    pass  # engine busy or dying: keep the last snapshot
+                finally:
+                    e.lock.release()
+        live = self.live
+        if self.busy and live:
+            ctx_used = len(e.tokens) + live[0]   # prompt fed + tokens out so far
+        elif mem and mem.get("pos"):
+            ctx_used = mem["pos"]                # engine's true position (idle)
+        else:
+            ctx_used = len(e.tokens)
+        return {
+            "state": "idle" if not self.busy else ("generating" if live else "reading"),
+            "model": self.name,
+            "capacity": e.capacity,
+            "pos": (mem or {}).get("pos"),
+            "ctx_used": ctx_used,
+            "live": ({"tokens": live[0],
+                      "decode_s": max(1e-6, now - live[1]),
+                      "tok_s": live[0] / max(1e-6, now - live[1])} if live else None),
+            "last": self.last,
+            "totals": self.totals,
+            "vram": mem,
+            "uptime_s": now - self._started,
+            "time": now,
+        }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2002,6 +2201,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, lst if path == "/v1/models" else lst["data"][0])
         elif path in ("/health", ""):
             self.send_json(200, {"status": "ok"})
+        elif path == "/stats":
+            self.send_json(200, self.model.stats_snapshot())
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
@@ -2028,9 +2229,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": {"message": "not found"}})
         except (ValueError, KeyError, TypeError) as e:
             self.send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as e:
+            # Client dropped the connection mid-stream (WinError 10054/10053). There is
+            # no one left to answer — log it and move on. Sending a 500 here would just
+            # double-fault on the dead socket (the old behavior printed two tracebacks).
+            sys.stderr.write("client disconnected mid-request: %r\n" % (e,))
         except Exception as e:  # engine failure
             import traceback; traceback.print_exc()
-            self.send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+            try:
+                self.send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
+                pass  # client already gone; the 500 has nowhere to go
 
     # Anthropic's Messages API: the request is translated to the chat body below, run through
     # the same code, and its output translated back (anthropic_api.Converter stands in for the
@@ -2108,13 +2317,17 @@ class Handler(BaseHTTPRequestHandler):
     def chat(self, body):
         m = self.model
         ephemeral = is_ephemeral_request(body)
-        if not ephemeral:
-            m.engine.begin_fg_wait()
+        m.busy += 1
         try:
-            self._chat_locked(body, ephemeral)
-        finally:
             if not ephemeral:
-                m.engine.end_fg_wait()
+                m.engine.begin_fg_wait()
+            try:
+                self._chat_locked(body, ephemeral)
+            finally:
+                if not ephemeral:
+                    m.engine.end_fg_wait()
+        finally:
+            m.busy -= 1
 
     def _chat_locked(self, body, ephemeral):
         m = self.model
@@ -2194,7 +2407,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                 query_split=query_split, ephemeral=ephemeral,
-                                on_progress=on_progress, images=images, comp_ctx=comp_ctx):
+                                on_progress=on_progress, images=images, comp_ctx=comp_ctx,
+                                thinking=thinking):
             text += delta
             if fin:
                 finish = fin
@@ -2288,9 +2502,13 @@ class Handler(BaseHTTPRequestHandler):
         prompt = body["prompt"]
         ids = m.tok.encode(prompt, add_special_tokens=False).ids
         text, finish = "", None
-        for delta, fin in m.run(ids, body, skip_special_tokens=True):
-            text += delta
-            finish = fin or finish
+        m.busy += 1
+        try:
+            for delta, fin in m.run(ids, body, skip_special_tokens=True):
+                text += delta
+                finish = fin or finish
+        finally:
+            m.busy -= 1
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",
                              "created": int(time.time()), "model": m.name,
                              "choices": [{"index": 0, "text": text, "finish_reason": finish}],
