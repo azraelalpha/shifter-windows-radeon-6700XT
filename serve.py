@@ -60,7 +60,8 @@ PIN_MIN_TOKENS = int(os.environ.get("SHIFTER_PIN_MIN_TOKENS", "256"))  # ignore 
 PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
-ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
+ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2   # superseded by the SPLIT_HISTORY ring (see below); kept so
+                                    # the slot layout stays documented and referenced
 EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 CAND_SLOT = PIN_SLOTS + 4
 FG_SAVE_SLOT = PIN_SLOTS + 5
@@ -79,6 +80,21 @@ ASIDE_EXT_SLOTS = tuple(PIN_SLOTS + 7 + i for i in range(4))  # wider reaches of
 # The prompt's KV is never overwritten by generation (it only writes past the boundary), so the
 # snapshot does not need to carry KV. See Model.run's GeneratorExit rollback.
 DISCONNECT_SAVE_SLOT = PIN_SLOTS + 11
+# Branch-point history: SPLIT_HISTORY state-only snapshots of recent prompt boundaries.
+# Every request's split checkpoint used to overwrite ONE active slot, so a background episode
+# that extends the conversation's cache chain — a post-turn skill review, a subagent — pushed
+# the branch point out of the cache: the episode's own deeper checkpoints replaced it, and when
+# the next main turn forked back to the branch point (the episode's content never enters the
+# stored history) the only match left was the system prefix, costing a full re-prefill of
+# everything past it. The ring keeps the most recent SPLIT_HISTORY boundaries; a forked turn
+# resumes from the deepest one that is a true prefix of its prompt. Eviction drops the DEEPEST
+# entry: the shallow ones are the branch-point candidates, and a long episode churns the deep
+# entries without losing the branch point. SHIFTER_SPLIT_HISTORY=1 restores the old
+# single-slot behaviour. Cost: one state buffer (~63 MiB on Qwen4-35B; the engine's startup
+# "state" line) per slot, allocated lazily.
+SPLIT_HISTORY = max(1, int(os.environ.get("SHIFTER_SPLIT_HISTORY", "8")))
+SPLIT_RING_BASE = DISCONNECT_SAVE_SLOT + 1
+SPLIT_RING_SLOTS = tuple(SPLIT_RING_BASE + i for i in range(SPLIT_HISTORY))
 ASIDE_MIN_TOKENS = 2048       # not worth it below this many tokens past the pinned start
 ASIDE_MAX_POSITIONS = int(os.environ.get("SHIFTER_ASIDE_MAX_POSITIONS", "250000"))  # saved positions at most (env-tunable; ~2.9 GB snapshot buffer at 250K, 8-bit cache)
 ASIDE_GEN = 4096              # the room given to a side request's answer
@@ -772,8 +788,7 @@ class Engine:
                     self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False)
                     self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
                 elif kind == "active_split":
-                    self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False)
-                    self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
+                    self._split_checkpoint(done, prompt)
 
             if done < len(prompt):
                 self._feed_slice(prompt, done, len(prompt), images=images)
@@ -900,6 +915,27 @@ class Engine:
         sys.stderr.write("cache: rolled back to the prompt boundary after a client drop (%d tokens "
                          "held; the retry resumes from cache)\n" % len(self.tokens))
         return True
+
+    # ----- branch-point history (see SPLIT_HISTORY) -----
+    def _split_checkpoint(self, done, prompt):
+        """Record this request's prompt boundary in the branch-point history, replacing the old
+        single overwriting active_split slot. Entries are state-only snapshots (the prompt's KV
+        stays in the live cache); matching, filtering, set-aside and rollback treat them like any
+        other active snapshot — they live in `self.active` under their ring slot."""
+        toks = list(prompt[:done])
+        ring = [s for s in self.active if s in SPLIT_RING_SLOTS]
+        slot = None
+        if len(ring) >= SPLIT_HISTORY:
+            slot = max(ring, key=lambda s: len(self.active[s]))  # evict the deepest entry
+        else:
+            for s in SPLIT_RING_SLOTS:
+                if s not in self.active:
+                    slot = s
+                    break
+        if slot is None:
+            return  # defensive: ring bookkeeping gone wrong — skip, never corrupt the request
+        self.call(op="snapshot", slot=slot, kv=False)
+        self.active[slot] = toks
 
 
 TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
